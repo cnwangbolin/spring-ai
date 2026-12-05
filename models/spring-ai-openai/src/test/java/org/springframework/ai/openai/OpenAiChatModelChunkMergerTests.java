@@ -18,6 +18,7 @@ package org.springframework.ai.openai;
 
 import java.util.List;
 
+import com.openai.core.ObjectMappers;
 import com.openai.models.chat.completions.ChatCompletion;
 import com.openai.models.chat.completions.ChatCompletionChunk;
 import com.openai.models.chat.completions.ChatCompletionChunk.Choice;
@@ -169,6 +170,107 @@ class OpenAiChatModelChunkMergerTests {
 		assertThat(functionToolCall.id()).isEqualTo("call_1");
 		assertThat(functionToolCall.function().name()).isEqualTo("get_weather");
 		assertThat(functionToolCall.function().arguments()).isEmpty();
+	}
+
+	// Captured on 2026-12-05 from an OpenAI-compatible gateway in front of iFlytek Spark
+	// (model
+	// "kunlunllm-70b"): the tool call is a complete message in place of the delta.
+	private static final String WHOLE_TOOL_CALL_MESSAGE = """
+			{"choices":[{"index":22,"message":{"role":"assistant","tool_calls":[{"function":{"arguments":"{\\"query\\":\\"AI news\\"}","name":"web_search"},"id":"chat-vazfhdgy_spark-gpt-v30_turing-spark","type":"function"}]}}],"created":1796464304,"id":"chatcmpl-123","model":"kunlunllm-70b","object":"chat.completion.chunk"}
+			""";
+
+	@Test
+	void toolCallSentAsWholeMessageWithoutDeltaBecomesFinishedToolCallDeltas() throws Exception {
+		ChatCompletionChunk wholeMessage = ObjectMappers.jsonMapper()
+			.readValue(WHOLE_TOOL_CALL_MESSAGE, ChatCompletionChunk.class);
+		assertThat(wholeMessage.choices().get(0)._delta().asKnown()).isEmpty();
+
+		ChatCompletionChunk normalized = OpenAiChatModel.ChunkMerger.wholeMessageAsDelta(wholeMessage);
+
+		assertThat(OpenAiChatModel.ChunkMerger.hasToolCall(normalized)).isTrue();
+		// The server sends no finish reason for it: a tool call sent whole is a finished
+		// tool call
+		assertThat(OpenAiChatModel.ChunkMerger.toolCallsDone(normalized)).isTrue();
+		Choice choice = normalized.choices().get(0);
+		assertThat(choice.index()).isEqualTo(22L);
+		assertThat(choice.delta().role()).contains(Delta.Role.ASSISTANT);
+		assertThat(choice.delta().toolCalls().orElseThrow()).extracting(ToolCall::index).containsExactly(0L);
+		ChatCompletionMessageFunctionToolCall functionToolCall = OpenAiChatModel.ChunkMerger
+			.chunkToChatCompletion(normalized)
+			.choices()
+			.get(0)
+			.message()
+			.toolCalls()
+			.orElseThrow()
+			.get(0)
+			.function()
+			.orElseThrow();
+		assertThat(functionToolCall.id()).isEqualTo("chat-vazfhdgy_spark-gpt-v30_turing-spark");
+		assertThat(functionToolCall.function().name()).isEqualTo("web_search");
+		assertThat(functionToolCall.function().arguments()).isEqualTo("{\"query\":\"AI news\"}");
+	}
+
+	@Test
+	void parallelToolCallsOfWholeMessageAreIndexedByPosition() throws Exception {
+		ChatCompletionChunk wholeMessage = ObjectMappers.jsonMapper()
+			.readValue(
+					"""
+							{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"function":{"arguments":"{}","name":"first"},"id":"call_a","type":"function"},{"function":{"arguments":"{}","name":"second"},"id":"call_b","type":"function"}]}}],"created":1,"id":"chatcmpl-123","model":"test-model","object":"chat.completion.chunk"}
+							""",
+					ChatCompletionChunk.class);
+
+		List<ToolCall> toolCalls = OpenAiChatModel.ChunkMerger.wholeMessageAsDelta(wholeMessage)
+			.choices()
+			.get(0)
+			.delta()
+			.toolCalls()
+			.orElseThrow();
+
+		assertThat(toolCalls).extracting(ToolCall::index).containsExactly(0L, 1L);
+		assertThat(toolCalls).extracting(toolCall -> toolCall.id().orElseThrow()).containsExactly("call_a", "call_b");
+		assertThat(toolCalls).extracting(toolCall -> toolCall.function().orElseThrow().name().orElseThrow())
+			.containsExactly("first", "second");
+	}
+
+	@Test
+	void wholeMessageWithoutToolCallsKeepsTheFinishReasonOfTheServer() throws Exception {
+		ChatCompletionChunk wholeMessage = ObjectMappers.jsonMapper()
+			.readValue(
+					"""
+							{"choices":[{"index":0,"finish_reason":"length","message":{"role":"assistant","content":"Looking up."}}],"created":1,"id":"chatcmpl-123","model":"test-model","object":"chat.completion.chunk"}
+							""",
+					ChatCompletionChunk.class);
+
+		ChatCompletionChunk normalized = OpenAiChatModel.ChunkMerger.wholeMessageAsDelta(wholeMessage);
+
+		Choice choice = normalized.choices().get(0);
+		assertThat(OpenAiChatModel.ChunkMerger.hasToolCall(normalized)).isFalse();
+		assertThat(choice.finishReason()).contains(FinishReason.LENGTH);
+		assertThat(choice.delta().content()).contains("Looking up.");
+	}
+
+	@Test
+	void chunkWhoseChoicesCarryDeltasIsPassedOnUnchanged() {
+		ChatCompletionChunk chunk = chunk(null, toolCallDelta(0, "call_1", "get_weather", ""));
+		ChatCompletionChunk finished = finishChunk();
+
+		assertThat(OpenAiChatModel.ChunkMerger.wholeMessageAsDelta(chunk)).isSameAs(chunk);
+		assertThat(OpenAiChatModel.ChunkMerger.wholeMessageAsDelta(finished)).isSameAs(finished);
+	}
+
+	@Test
+	void chunkWithoutDeltaAndWithoutMessageIsLeftAlone() throws Exception {
+		// Nothing to turn into a delta: reading it still fails, as a server sending this
+		// is not one we know
+		ChatCompletionChunk chunk = ObjectMappers.jsonMapper()
+			.readValue(
+					"""
+							{"choices":[{"index":0}],"created":1,"id":"chatcmpl-123","model":"test-model","object":"chat.completion.chunk"}
+							""",
+					ChatCompletionChunk.class);
+
+		assertThat(OpenAiChatModel.ChunkMerger.wholeMessageAsDelta(chunk)).isSameAs(chunk);
+		assertThat(chunk.choices().get(0)._delta().asKnown()).isEmpty();
 	}
 
 	private static ChatCompletionChunk chunk(@Nullable FinishReason finishReason, ToolCall... toolCalls) {

@@ -33,6 +33,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.openai.client.OpenAIClient;
 import com.openai.client.OpenAIClientAsync;
+import com.openai.core.JsonField;
 import com.openai.core.JsonValue;
 import com.openai.core.ObjectMappers;
 import com.openai.core.RequestOptions;
@@ -384,7 +385,9 @@ public final class OpenAiChatModel implements ChatModel {
 	}
 
 	/**
-	 * Converts the SDK's {@link AsyncStreamResponse} of chunks to a {@link Flux}.
+	 * Converts the SDK's {@link AsyncStreamResponse} of chunks to a {@link Flux}. A
+	 * choice that comes as a complete message in place of its delta is turned into the
+	 * delta it stands for first, see {@link ChunkMerger#wholeMessageAsDelta}.
 	 */
 	private Flux<ChatCompletionChunk> streamChunks(ChatCompletionCreateParams request, RequestOptions requestOptions) {
 		return Flux.<ChatCompletionChunk>create(sink -> {
@@ -400,7 +403,7 @@ public final class OpenAiChatModel implements ChatModel {
 					sink.complete();
 				}
 			});
-		});
+		}).map(ChunkMerger::wholeMessageAsDelta);
 	}
 
 	/**
@@ -1751,6 +1754,113 @@ public final class OpenAiChatModel implements ChatModel {
 		static boolean toolCallsDone(ChatCompletionChunk chunk) {
 			return !chunk.choices().isEmpty()
 					&& FinishReason.TOOL_CALLS == chunk.choices().get(0).finishReason().orElse(null);
+		}
+
+		/**
+		 * Turns a choice that carries a complete {@code message} in place of its
+		 * {@code delta} into one with a delta.
+		 * <p>
+		 * Some OpenAI-compatible servers stream a tool call as a complete message instead
+		 * of as delta fragments. Seen on 2026-12-05 with iFlytek Spark behind an
+		 * OpenAI-compatible gateway (model "kunlunllm-70b"): a chunk whose choice has
+		 * {@code message.tool_calls} and no {@code delta}, followed by an empty delta
+		 * with finish reason {@code stop}. Reading {@link Choice#delta()} of such a
+		 * choice throws {@link OpenAIInvalidDataException}, which fails the whole call
+		 * before anything is streamed. The complete message is turned into the delta it
+		 * stands for. A tool call sent whole is a finished tool call, so the choice then
+		 * ends with {@code tool_calls} as the OpenAI API does, unless the server already
+		 * sent a finish reason.
+		 * </p>
+		 * @return the chunk to pass on: the given one when all its choices carry a delta,
+		 * else a rebuilt one
+		 */
+		static ChatCompletionChunk wholeMessageAsDelta(ChatCompletionChunk chunk) {
+			List<Choice> choices = chunk.choices();
+			if (choices.stream().noneMatch(ChunkMerger::hasMessageInsteadOfDelta)) {
+				return chunk;
+			}
+			return chunk.toBuilder().choices(choices.stream().map(ChunkMerger::withDelta).toList()).build();
+		}
+
+		private static boolean hasMessageInsteadOfDelta(Choice choice) {
+			return choice._delta().asKnown().isEmpty() && messageProperty(choice) != null;
+		}
+
+		private static Choice withDelta(Choice choice) {
+			Map<String, JsonValue> message = messageProperty(choice);
+			if (message == null) {
+				return choice;
+			}
+			Delta.Builder delta = Delta.builder();
+			stringProperty(message, "role").ifPresent(role -> delta.role(Delta.Role.of(role)));
+			stringProperty(message, "content").ifPresent(delta::content);
+			for (String reasoningKey : List.of("reasoning_content", "reasoning")) {
+				stringProperty(message, reasoningKey)
+					.ifPresent(reasoning -> delta.putAdditionalProperty(reasoningKey, JsonValue.from(reasoning)));
+			}
+			List<ToolCall> toolCalls = toolCallDeltas(message.get("tool_calls"));
+			if (!toolCalls.isEmpty()) {
+				delta.toolCalls(toolCalls);
+			}
+			Choice.Builder rebuilt = choice.toBuilder().delta(delta.build());
+			if (!toolCalls.isEmpty() && choice.finishReason().isEmpty()) {
+				rebuilt.finishReason(FinishReason.TOOL_CALLS);
+			}
+			return rebuilt.build();
+		}
+
+		/**
+		 * The raw {@code message} of a choice, which the SDK keeps as a property it does
+		 * not know; null when absent
+		 */
+		private static @Nullable Map<String, JsonValue> messageProperty(Choice choice) {
+			return objectMember(choice._additionalProperties(), "message");
+		}
+
+		/**
+		 * Tool calls of a complete message as the deltas they stand for: indexed by
+		 * position, each sent whole
+		 */
+		private static List<ToolCall> toolCallDeltas(@Nullable JsonValue toolCalls) {
+			if (toolCalls == null) {
+				return List.of();
+			}
+			List<ToolCall> deltas = new ArrayList<>();
+			for (JsonValue toolCall : field(toolCalls).asArray().orElse(List.of())) {
+				Map<String, JsonValue> call = objectMembers(toolCall);
+				Function.Builder function = Function.builder();
+				Map<String, JsonValue> functionProperty = objectMember(call, "function");
+				if (functionProperty != null) {
+					stringProperty(functionProperty, "name").ifPresent(function::name);
+					stringProperty(functionProperty, "arguments").ifPresent(function::arguments);
+				}
+				ToolCall.Builder toolCallDelta = ToolCall.builder().index(deltas.size()).function(function.build());
+				stringProperty(call, "id").ifPresent(toolCallDelta::id);
+				deltas.add(toolCallDelta.build());
+			}
+			return deltas;
+		}
+
+		private static Map<String, JsonValue> objectMembers(JsonValue object) {
+			return field(object).asObject().orElse(Map.of());
+		}
+
+		private static @Nullable Map<String, JsonValue> objectMember(Map<String, JsonValue> object, String key) {
+			JsonValue value = object.get(key);
+			return value == null ? null : field(value).asObject().orElse(null);
+		}
+
+		private static Optional<String> stringProperty(Map<String, JsonValue> object, String key) {
+			JsonValue value = object.get(key);
+			return value == null ? Optional.empty() : field(value).asString();
+		}
+
+		/**
+		 * A JSON value seen as its base class: {@link JsonValue} extends the raw
+		 * {@link JsonField}, so calling the accessors on it returns them erased.
+		 */
+		private static JsonField<?> field(JsonValue value) {
+			return value;
 		}
 
 		static ChatCompletionChunk mergeChunks(List<ChatCompletionChunk> chunks) {

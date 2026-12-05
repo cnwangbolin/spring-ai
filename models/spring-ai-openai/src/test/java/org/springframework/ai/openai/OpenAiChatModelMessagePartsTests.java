@@ -699,6 +699,41 @@ class OpenAiChatModelMessagePartsTests {
 			.containsExactly(new AssistantMessage.ToolCall("call_1", "function", "getWeather", "{\"city\":\"Paris\"}"));
 	}
 
+	@Test
+	void streamingToolCallSentAsWholeMessageStreamsTheCompleteCall() throws Exception {
+		// Captured on 2026-12-05 from an OpenAI-compatible gateway in front of iFlytek
+		// Spark (model
+		// "kunlunllm-70b"): the tool call is a complete message in place of the delta,
+		// then an empty
+		// delta ends the stream with "stop". Reading the delta of such a choice failed
+		// the whole call.
+		List<ChatCompletionChunk> chunks = List.of(
+				ObjectMappers.jsonMapper()
+					.readValue(
+							"""
+									{"choices":[{"index":22,"message":{"role":"assistant","tool_calls":[{"function":{"arguments":"{\\"query\\":\\"AI news\\"}","name":"web_search"},"id":"chat-vazfhdgy","type":"function"}]}}],"created":1,"id":"chatcmpl-123","model":"kunlunllm-70b","object":"chat.completion.chunk"}
+									""",
+							ChatCompletionChunk.class),
+				ObjectMappers.jsonMapper()
+					.readValue(
+							"""
+									{"choices":[{"delta":{},"finish_reason":"stop","index":22}],"created":1,"id":"chatcmpl-123","model":"kunlunllm-70b","object":"chat.completion.chunk","usage":{"completion_tokens":45,"prompt_tokens":253,"total_tokens":298}}
+									""",
+							ChatCompletionChunk.class));
+
+		AtomicReference<ChatResponse> aggregatedRef = new AtomicReference<>();
+		List<ChatResponse> responses = new MessageAggregator().aggregate(streamResponses(chunks), aggregatedRef::set)
+			.collectList()
+			.block();
+
+		AssistantMessage.ToolCall toolCall = new AssistantMessage.ToolCall("chat-vazfhdgy", "function", "web_search",
+				"{\"query\":\"AI news\"}");
+		assertThat(aggregatedRef.get().getResult().getOutput().getToolCalls()).containsExactly(toolCall);
+		assertThat(aggregatedRef.get().getResult().getOutput().getText()).isEmpty();
+		assertThat(responses).anySatisfy(response -> assertThat(response.getResult().getOutput().getParts())
+			.containsExactly(StreamingParts.complete(ToolCallPart.of(toolCall), 0)));
+	}
+
 	// -- helpers --
 
 	private static ChatCompletionChunk.Choice.Delta.ToolCall toolCallDelta(String id, String name, String arguments) {
