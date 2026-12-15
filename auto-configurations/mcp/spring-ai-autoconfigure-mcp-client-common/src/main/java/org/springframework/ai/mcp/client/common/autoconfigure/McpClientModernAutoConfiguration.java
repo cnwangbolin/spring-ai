@@ -22,8 +22,10 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
+import io.modelcontextprotocol.json.McpJsonMapper;
 import io.modelcontextprotocol.json.jackson3.JacksonMcpJsonMapper;
 import io.modelcontextprotocol.modern.McpSchema.Implementation;
 import io.modelcontextprotocol.modern.client.McpAsyncClient;
@@ -32,6 +34,7 @@ import io.modelcontextprotocol.modern.client.McpSyncClient;
 import io.modelcontextprotocol.modern.client.transport.HttpClientMcpTransport;
 import io.modelcontextprotocol.modern.client.transport.McpHttpAuthorizationErrorHandler;
 import io.modelcontextprotocol.modern.client.transport.McpHttpRequestCustomizer;
+import io.modelcontextprotocol.modern.client.transport.StdioMcpClientTransport;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 import org.jspecify.annotations.Nullable;
@@ -48,6 +51,7 @@ import org.springframework.ai.mcp.annotation.spring.ClientMcpAsyncHandlersRegist
 import org.springframework.ai.mcp.annotation.spring.ClientMcpSyncHandlersRegistry;
 import org.springframework.ai.mcp.client.common.autoconfigure.properties.McpClientCommonProperties;
 import org.springframework.ai.mcp.client.common.autoconfigure.properties.McpClientModernProperties;
+import org.springframework.ai.mcp.client.common.autoconfigure.properties.McpStdioClientProperties;
 import org.springframework.ai.mcp.client.common.autoconfigure.properties.McpStreamableHttpClientProperties;
 import org.springframework.ai.mcp.client.common.autoconfigure.properties.McpStreamableHttpClientProperties.ConnectionParameters;
 import org.springframework.ai.mcp.customizer.McpClientCustomizer;
@@ -63,6 +67,7 @@ import org.springframework.ai.mcp.modern.client.SyncModernMcpChangeSubscriber;
 import org.springframework.ai.mcp.modern.client.SyncModernMcpClientScope;
 import org.springframework.ai.mcp.modern.client.SyncModernMcpConnection;
 import org.springframework.ai.mcp.modern.client.SyncModernMcpToolCallCustomizer;
+import org.springframework.beans.factory.BeanClassLoaderAware;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -72,22 +77,26 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Lazy;
+import org.springframework.util.ClassUtils;
 import org.springframework.util.StringUtils;
 
 /**
  * Auto-configuration of the MCP client connections that speak the 2026-07-28 ("modern")
  * protocol revision. A connection is modern when its {@code protocol} property is
  * {@code MODERN}, for example
- * {@code spring.ai.mcp.client.streamable-http.connections.tickets.protocol=MODERN}.
- * Connections without that property stay on the legacy protocol, so an application can
- * talk to legacy and modern servers at the same time.
+ * {@code spring.ai.mcp.client.streamable-http.connections.tickets.protocol=MODERN} or
+ * {@code spring.ai.mcp.client.stdio.connections.files.protocol=MODERN}. Connections
+ * without that property stay on the legacy protocol, so an application can talk to legacy
+ * and modern servers at the same time.
  * <p>
  * It creates three kinds of beans, the first two being the modern counterparts of the
  * legacy transports and clients:
  * <ul>
  * <li>a {@link NamedModernClientMcpTransport} for each modern connection under
  * {@code spring.ai.mcp.client.streamable-http.connections}, on the JDK
- * {@code HttpClient};</li>
+ * {@code HttpClient}, and for each modern connection under
+ * {@code spring.ai.mcp.client.stdio.connections}, on the standard streams of the server
+ * process that it starts;</li>
  * <li>a {@link SyncModernMcpConnection} for each transport, or an
  * {@link AsyncModernMcpConnection} with {@code spring.ai.mcp.client.type=ASYNC}, which
  * creates a client for each request, or holds one shared client if the connection sets
@@ -110,7 +119,9 @@ import org.springframework.util.StringUtils;
  * {@code ToolCallbackProvider}.
  * <p>
  * Modern clients are created without contacting the server, so nothing is sent at startup
- * and {@code spring.ai.mcp.client.initialized} does not apply to them.
+ * and {@code spring.ai.mcp.client.initialized} does not apply to them. The server process
+ * of a modern STDIO connection is started at startup, though, and ended when the
+ * application context is closed.
  * <p>
  * With the asynchronous client type the tools are listed and called through the
  * asynchronous client of the SDK, which holds no caller: an
@@ -131,10 +142,12 @@ import org.springframework.util.StringUtils;
  * Customization points:
  * <ul>
  * <li>{@code McpClientCustomizer<HttpClientMcpTransport.Builder>} beans customize a
+ * Streamable HTTP transport, and
+ * {@code McpClientCustomizer<StdioMcpClientTransport.Builder>} beans a STDIO
  * transport;</li>
  * <li>{@link McpHttpRequestCustomizer} beans and a
- * {@link McpHttpAuthorizationErrorHandler} bean are added to every transport, for example
- * to send an access token;</li>
+ * {@link McpHttpAuthorizationErrorHandler} bean are added to every Streamable HTTP
+ * transport, for example to send an access token;</li>
  * <li>{@code McpClientCustomizer<McpClient.SyncBuilder>} beans customize a client, for
  * example to set its {@code transportContextProvider}. With the default
  * {@code PER_REQUEST} client scope they run for each new client, on the thread that
@@ -160,14 +173,16 @@ import org.springframework.util.StringUtils;
 @AutoConfiguration
 @ConditionalOnClass(McpClient.class)
 @EnableConfigurationProperties({ McpClientCommonProperties.class, McpClientModernProperties.class,
-		McpStreamableHttpClientProperties.class })
+		McpStreamableHttpClientProperties.class, McpStdioClientProperties.class })
 @ConditionalOnProperty(prefix = McpClientCommonProperties.CONFIG_PREFIX, name = "enabled", havingValue = "true",
 		matchIfMissing = true)
-public class McpClientModernAutoConfiguration {
+public class McpClientModernAutoConfiguration implements BeanClassLoaderAware {
 
 	private static final Log logger = LogFactory.getLog(McpClientModernAutoConfiguration.class);
 
 	private static final String DEFAULT_ENDPOINT = "/mcp";
+
+	private static final String CONTEXT_REGISTRY_CLASS_NAME = "io.micrometer.context.ContextRegistry";
 
 	/** The pauses before a listen stream is opened again grow to at least this. */
 	private static final Duration MIN_LISTEN_REOPEN_DELAY = Duration.ofSeconds(1);
@@ -185,6 +200,9 @@ public class McpClientModernAutoConfiguration {
 	 */
 	private static final List<Class<? extends Annotation>> LIST_CHANGED_HANDLER_ANNOTATIONS = List
 		.of(McpToolListChanged.class, McpPromptListChanged.class, McpResourceListChanged.class);
+
+	/** The class loader of the application, which sees the services of its libraries. */
+	private @Nullable ClassLoader beanClassLoader;
 
 	/**
 	 * Creates a transport on the JDK {@code HttpClient} for each modern Streamable HTTP
@@ -234,15 +252,64 @@ public class McpClientModernAutoConfiguration {
 	}
 
 	/**
+	 * Starts the server process of each modern STDIO connection, and ends the processes
+	 * when the application context is closed. A modern client neither starts nor closes
+	 * the transport it is given, so, unlike a modern Streamable HTTP connection, a modern
+	 * STDIO connection does something at startup: a server process that cannot be started
+	 * fails it.
+	 * <p>
+	 * The name of a modern connection selects its settings and prefixes its tools, so a
+	 * modern STDIO connection must not share its name with a modern Streamable HTTP
+	 * connection. That is checked before any process is started.
+	 * @param stdioProperties the configured STDIO connections
+	 * @param streamableProperties the configured Streamable HTTP connections
+	 * @param jsonMapperProvider the JSON mapper of the application, if any
+	 * @param transportCustomizers the customizers of the transport builders
+	 * @return the started transports
+	 */
+	@Bean
+	ModernStdioTransports modernStdioServerProcesses(McpStdioClientProperties stdioProperties,
+			McpStreamableHttpClientProperties streamableProperties, ObjectProvider<JsonMapper> jsonMapperProvider,
+			ObjectProvider<McpClientCustomizer<StdioMcpClientTransport.Builder>> transportCustomizers) {
+
+		Map<String, McpStdioClientProperties.Parameters> stdioConnections = stdioProperties.allConnections();
+
+		stdioConnections.forEach((name, parameters) -> {
+			ConnectionParameters streamable = streamableProperties.getConnections().get(name);
+			if (parameters.isModern() && streamable != null && streamable.isModern()) {
+				throw new IllegalStateException("The MCP connection name '" + name + "' is used by a modern "
+						+ "Streamable HTTP connection and by a modern STDIO connection. Give them different names: "
+						+ "the name selects the settings of a modern connection and prefixes its tools.");
+			}
+		});
+
+		return ModernStdioTransports.start(stdioConnections, mcpJsonMapper(jsonMapperProvider),
+				transportCustomizers.orderedStream().toList());
+	}
+
+	/**
+	 * Creates a transport on the standard streams of the server process of each modern
+	 * STDIO connection.
+	 * @param serverProcesses the started server processes
+	 * @return the named transports
+	 */
+	@Bean
+	List<NamedModernClientMcpTransport> modernStdioConnectionTransports(ModernStdioTransports serverProcesses) {
+		return serverProcesses.transports();
+	}
+
+	/**
 	 * Creates a connection for each named transport. All clients of a connection share
 	 * its transport. The client scope is read from the configured connection of the same
 	 * name, so a transport contributed by the application without such a connection gets
 	 * a client for each request.
 	 * @param transportsProvider the named transports, auto-configured or contributed by
 	 * the application
-	 * @param streamableProperties the configured connections
+	 * @param streamableProperties the configured Streamable HTTP connections
+	 * @param stdioProperties the configured STDIO connections
 	 * @param commonProperties the common MCP client properties
 	 * @param modernProperties the modern MCP client properties
+	 * @param jsonMapperProvider the JSON mapper of the application, if any
 	 * @param clientCustomizers the customizers of the client builders
 	 * @param handlersRegistry the registry of the annotated client handler methods, if
 	 * the annotation scanner is enabled
@@ -256,13 +323,18 @@ public class McpClientModernAutoConfiguration {
 			matchIfMissing = true)
 	public List<SyncModernMcpConnection> modernMcpSyncConnections(
 			ObjectProvider<List<NamedModernClientMcpTransport>> transportsProvider,
-			McpStreamableHttpClientProperties streamableProperties, McpClientCommonProperties commonProperties,
-			McpClientModernProperties modernProperties,
+			McpStreamableHttpClientProperties streamableProperties, McpStdioClientProperties stdioProperties,
+			McpClientCommonProperties commonProperties, McpClientModernProperties modernProperties,
+			ObjectProvider<JsonMapper> jsonMapperProvider,
 			ObjectProvider<McpClientCustomizer<McpClient.SyncBuilder>> clientCustomizers,
 			ObjectProvider<ClientMcpSyncHandlersRegistry> handlersRegistry,
 			ObjectProvider<SyncModernMcpClientScope> clientScopeProvider) {
 
+		loadContextRegistry();
+
 		ClientMcpSyncHandlersRegistry handlers = handlersRegistry.getIfAvailable();
+		McpJsonMapper jsonMapper = mcpJsonMapper(jsonMapperProvider);
+		Function<String, ConnectionSettings> settingsByName = connectionSettings(streamableProperties, stdioProperties);
 
 		Implementation clientInfo = Implementation.builder(commonProperties.getName(), commonProperties.getVersion())
 			.build();
@@ -279,19 +351,18 @@ public class McpClientModernAutoConfiguration {
 
 			McpModernConnectionInfo connectionInfo = new McpModernConnectionInfo(namedTransport.name(), clientInfo);
 
-			ConnectionParameters parameters = streamableProperties.getConnections().get(namedTransport.name());
+			ConnectionSettings settings = settingsByName.apply(namedTransport.name());
 
 			if (handlers != null) {
-				warnAboutUnsupportedHandlers(namedTransport.name(), handlers,
-						parameters != null && parameters.isListening());
+				warnAboutUnsupportedHandlers(namedTransport.name(), handlers, settings.listening());
 			}
 
 			Supplier<McpSyncClient> clientFactory = () -> buildClient(namedTransport, clientInfo, commonProperties,
-					modernProperties, handlers, customizers);
-			if (parameters != null && parameters.isSharedClient()) {
+					modernProperties, jsonMapper, handlers, customizers);
+			if (settings.sharedClient()) {
 				connections.add(SyncModernMcpConnection.shared(connectionInfo, clientFactory.get()));
 			}
-			else if (parameters != null && parameters.isCustomClientScope()) {
+			else if (settings.customClientScope()) {
 				// Asked for only by a connection that needs it.
 				SyncModernMcpClientScope clientScope = clientScopeProvider.getIfAvailable();
 				if (clientScope == null) {
@@ -320,9 +391,11 @@ public class McpClientModernAutoConfiguration {
 	 * that resolves the tools.
 	 * @param transportsProvider the named transports, auto-configured or contributed by
 	 * the application
-	 * @param streamableProperties the configured connections
+	 * @param streamableProperties the configured Streamable HTTP connections
+	 * @param stdioProperties the configured STDIO connections
 	 * @param commonProperties the common MCP client properties
 	 * @param modernProperties the modern MCP client properties
+	 * @param jsonMapperProvider the JSON mapper of the application, if any
 	 * @param clientCustomizers the customizers of the client builders
 	 * @param clientScopeProvider the bean that selects the clients of the connections
 	 * with the {@code CUSTOM} client scope, which must be defined if there is such a
@@ -336,14 +409,19 @@ public class McpClientModernAutoConfiguration {
 	@ConditionalOnProperty(prefix = McpClientCommonProperties.CONFIG_PREFIX, name = "type", havingValue = "ASYNC")
 	public List<AsyncModernMcpConnection> modernMcpAsyncConnections(
 			ObjectProvider<List<NamedModernClientMcpTransport>> transportsProvider,
-			McpStreamableHttpClientProperties streamableProperties, McpClientCommonProperties commonProperties,
-			McpClientModernProperties modernProperties,
+			McpStreamableHttpClientProperties streamableProperties, McpStdioClientProperties stdioProperties,
+			McpClientCommonProperties commonProperties, McpClientModernProperties modernProperties,
+			ObjectProvider<JsonMapper> jsonMapperProvider,
 			ObjectProvider<McpClientCustomizer<McpClient.AsyncBuilder>> clientCustomizers,
 			ObjectProvider<AsyncModernMcpClientScope> clientScopeProvider,
 			ObjectProvider<AsyncModernMcpTransportContextProvider> transportContextProvider,
 			ObjectProvider<ClientMcpAsyncHandlersRegistry> handlersRegistry) {
 
+		loadContextRegistry();
+
 		ClientMcpAsyncHandlersRegistry handlers = handlersRegistry.getIfAvailable();
+		McpJsonMapper jsonMapper = mcpJsonMapper(jsonMapperProvider);
+		Function<String, ConnectionSettings> settingsByName = connectionSettings(streamableProperties, stdioProperties);
 
 		Implementation clientInfo = Implementation.builder(commonProperties.getName(), commonProperties.getVersion())
 			.build();
@@ -360,17 +438,16 @@ public class McpClientModernAutoConfiguration {
 			.toList()) {
 
 			McpModernConnectionInfo connectionInfo = new McpModernConnectionInfo(namedTransport.name(), clientInfo);
-			ConnectionParameters parameters = streamableProperties.getConnections().get(namedTransport.name());
+			ConnectionSettings settings = settingsByName.apply(namedTransport.name());
 
 			if (handlers != null) {
-				warnAboutUnsupportedAsyncHandlers(namedTransport.name(), handlers,
-						parameters != null && parameters.isListening());
+				warnAboutUnsupportedAsyncHandlers(namedTransport.name(), handlers, settings.listening());
 			}
 
 			Supplier<McpAsyncClient> clientFactory = () -> buildAsyncClient(namedTransport, clientInfo,
-					commonProperties, modernProperties, handlers, customizers);
+					commonProperties, modernProperties, jsonMapper, handlers, customizers);
 			AsyncModernMcpConnection connection;
-			if (parameters != null && parameters.isSharedClient()) {
+			if (settings.sharedClient()) {
 				if (callerProvider != null) {
 					logger.warn("The MCP connection '" + namedTransport.name() + "' sets client-scope=SHARED, and an "
 							+ "AsyncModernMcpTransportContextProvider bean supplies the caller of each request. A "
@@ -379,7 +456,7 @@ public class McpClientModernAutoConfiguration {
 				}
 				connection = AsyncModernMcpConnection.shared(connectionInfo, clientFactory.get());
 			}
-			else if (parameters != null && parameters.isCustomClientScope()) {
+			else if (settings.customClientScope()) {
 				// Asked for only by a connection that needs it.
 				AsyncModernMcpClientScope clientScope = clientScopeProvider.getIfAvailable();
 				if (clientScope == null) {
@@ -407,7 +484,8 @@ public class McpClientModernAutoConfiguration {
 	 * any request, so it carries the identity of the application and not that of a
 	 * caller.
 	 * @param connectionsProvider the modern connections
-	 * @param streamableProperties the configured connections
+	 * @param streamableProperties the configured Streamable HTTP connections
+	 * @param stdioProperties the configured STDIO connections
 	 * @param modernProperties the modern MCP client properties
 	 * @param changeListeners the listeners of the application, which hear about what the
 	 * servers report next to the tool callback provider
@@ -422,8 +500,8 @@ public class McpClientModernAutoConfiguration {
 			matchIfMissing = true)
 	public SyncModernMcpChangeSubscriber modernMcpChangeSubscriber(
 			ObjectProvider<List<SyncModernMcpConnection>> connectionsProvider,
-			McpStreamableHttpClientProperties streamableProperties, McpClientModernProperties modernProperties,
-			ObjectProvider<SyncModernMcpChangeListener> changeListeners,
+			McpStreamableHttpClientProperties streamableProperties, McpStdioClientProperties stdioProperties,
+			McpClientModernProperties modernProperties, ObjectProvider<SyncModernMcpChangeListener> changeListeners,
 			ObjectProvider<ClientMcpSyncHandlersRegistry> handlersRegistry) {
 
 		ClientMcpSyncHandlersRegistry handlers = handlersRegistry.getIfAvailable();
@@ -432,10 +510,11 @@ public class McpClientModernAutoConfiguration {
 		SyncModernMcpChangeSubscriber.Builder subscriber = SyncModernMcpChangeSubscriber.builder()
 			.maxReopenDelay(coolDown.compareTo(MIN_LISTEN_REOPEN_DELAY) < 0 ? MIN_LISTEN_REOPEN_DELAY : coolDown);
 
+		Function<String, ConnectionSettings> settingsByName = connectionSettings(streamableProperties, stdioProperties);
+
 		connectionsProvider.stream().flatMap(List::stream).forEach(connection -> {
 			String name = connection.info().name();
-			ConnectionParameters parameters = streamableProperties.getConnections().get(name);
-			if (parameters != null && parameters.isListening()) {
+			if (settingsByName.apply(name).listening()) {
 				// The tools are always listened for. The prompts and the resources only
 				// if an annotated method wants to hear about them.
 				subscriber.connection(connection,
@@ -444,7 +523,7 @@ public class McpClientModernAutoConfiguration {
 			}
 		});
 
-		warnAboutListeningLegacyConnections(streamableProperties);
+		warnAboutListeningLegacyConnections(streamableProperties, stdioProperties);
 
 		changeListeners.orderedStream().forEach(subscriber::listener);
 
@@ -456,7 +535,8 @@ public class McpClientModernAutoConfiguration {
 	 * counterpart of {@link #modernMcpChangeSubscriber}. It tells
 	 * {@link AsyncModernMcpChangeListener} beans what the servers report.
 	 * @param connectionsProvider the modern connections
-	 * @param streamableProperties the configured connections
+	 * @param streamableProperties the configured Streamable HTTP connections
+	 * @param stdioProperties the configured STDIO connections
 	 * @param modernProperties the modern MCP client properties
 	 * @param changeListeners the listeners of the application, which hear about what the
 	 * servers report next to the tool callback provider
@@ -470,8 +550,8 @@ public class McpClientModernAutoConfiguration {
 	@ConditionalOnProperty(prefix = McpClientCommonProperties.CONFIG_PREFIX, name = "type", havingValue = "ASYNC")
 	public AsyncModernMcpChangeSubscriber modernMcpAsyncChangeSubscriber(
 			ObjectProvider<List<AsyncModernMcpConnection>> connectionsProvider,
-			McpStreamableHttpClientProperties streamableProperties, McpClientModernProperties modernProperties,
-			ObjectProvider<AsyncModernMcpChangeListener> changeListeners,
+			McpStreamableHttpClientProperties streamableProperties, McpStdioClientProperties stdioProperties,
+			McpClientModernProperties modernProperties, ObjectProvider<AsyncModernMcpChangeListener> changeListeners,
 			ObjectProvider<ClientMcpAsyncHandlersRegistry> handlersRegistry) {
 
 		ClientMcpAsyncHandlersRegistry handlers = handlersRegistry.getIfAvailable();
@@ -480,10 +560,11 @@ public class McpClientModernAutoConfiguration {
 		AsyncModernMcpChangeSubscriber.Builder subscriber = AsyncModernMcpChangeSubscriber.builder()
 			.maxReopenDelay(coolDown.compareTo(MIN_LISTEN_REOPEN_DELAY) < 0 ? MIN_LISTEN_REOPEN_DELAY : coolDown);
 
+		Function<String, ConnectionSettings> settingsByName = connectionSettings(streamableProperties, stdioProperties);
+
 		connectionsProvider.stream().flatMap(List::stream).forEach(connection -> {
 			String name = connection.info().name();
-			ConnectionParameters parameters = streamableProperties.getConnections().get(name);
-			if (parameters != null && parameters.isListening()) {
+			if (settingsByName.apply(name).listening()) {
 				// The tools are always listened for. The prompts and the resources only
 				// if an annotated method wants to hear about them.
 				subscriber.connection(connection,
@@ -492,7 +573,7 @@ public class McpClientModernAutoConfiguration {
 			}
 		});
 
-		warnAboutListeningLegacyConnections(streamableProperties);
+		warnAboutListeningLegacyConnections(streamableProperties, stdioProperties);
 
 		changeListeners.orderedStream().forEach(subscriber::listener);
 
@@ -502,13 +583,51 @@ public class McpClientModernAutoConfiguration {
 	/**
 	 * Only a connection that uses the modern protocol has a listen stream.
 	 */
-	private static void warnAboutListeningLegacyConnections(McpStreamableHttpClientProperties streamableProperties) {
+	private static void warnAboutListeningLegacyConnections(McpStreamableHttpClientProperties streamableProperties,
+			McpStdioClientProperties stdioProperties) {
+		List<String> names = new ArrayList<>();
 		streamableProperties.getConnections().forEach((name, parameters) -> {
 			if (parameters.isListening() && !parameters.isModern()) {
-				logger.warn("The MCP connection '" + name + "' sets listen=true but does not use the MODERN "
-						+ "protocol; no listen stream is opened for it.");
+				names.add(name);
 			}
 		});
+		stdioProperties.allConnections().forEach((name, parameters) -> {
+			if (parameters.isListening() && !parameters.isModern()) {
+				names.add(name);
+			}
+		});
+		for (String name : names) {
+			logger.warn("The MCP connection '" + name + "' sets listen=true but does not use the MODERN "
+					+ "protocol; no listen stream is opened for it.");
+		}
+	}
+
+	/**
+	 * Finds the settings of a modern connection by its name, among the configured
+	 * Streamable HTTP and STDIO connections. A transport contributed by the application
+	 * takes the settings of the configured connection of the same name, if there is one,
+	 * and the defaults otherwise.
+	 */
+	private static Function<String, ConnectionSettings> connectionSettings(
+			McpStreamableHttpClientProperties streamableProperties, McpStdioClientProperties stdioProperties) {
+
+		Map<String, McpStdioClientProperties.Parameters> stdioConnections = stdioProperties.allConnections();
+
+		return name -> {
+			ConnectionParameters streamable = streamableProperties.getConnections().get(name);
+			McpStdioClientProperties.Parameters stdio = stdioConnections.get(name);
+
+			// If both transports have a connection of that name, the modern one is meant.
+			// Both cannot be modern: that fails the startup.
+			if (stdio != null && (streamable == null || (stdio.isModern() && !streamable.isModern()))) {
+				return new ConnectionSettings(stdio.isSharedClient(), stdio.isCustomClientScope(), stdio.isListening());
+			}
+			if (streamable != null) {
+				return new ConnectionSettings(streamable.isSharedClient(), streamable.isCustomClientScope(),
+						streamable.isListening());
+			}
+			return ConnectionSettings.DEFAULT;
+		};
 	}
 
 	/**
@@ -586,13 +705,45 @@ public class McpClientModernAutoConfiguration {
 		};
 	}
 
+	@Override
+	public void setBeanClassLoader(ClassLoader classLoader) {
+		this.beanClassLoader = classLoader;
+	}
+
+	/**
+	 * Makes sure that the registry of the context-propagation library, with which Reactor
+	 * restores thread locals, reads the Reactor context before a modern connection is
+	 * used. A modern connection sends nothing at startup, so its first request could be
+	 * the first use of that registry, on a thread chosen by the application.
+	 * @see ModernMcpContextRegistry
+	 */
+	private void loadContextRegistry() {
+		ClassLoader classLoader = (this.beanClassLoader != null) ? this.beanClassLoader
+				: McpClientModernAutoConfiguration.class.getClassLoader();
+		if (ClassUtils.isPresent(CONTEXT_REGISTRY_CLASS_NAME, classLoader)) {
+			ModernMcpContextRegistry.load(classLoader);
+		}
+	}
+
+	/**
+	 * The JSON mapper of the modern clients: that of the application, as for the
+	 * transports. A client built without one would look the default up with the
+	 * {@code ServiceLoader} of the thread that builds it, which, with a client for each
+	 * request, is any thread that resolves the tools; the threads of the common
+	 * {@code ForkJoinPool} of an executable jar cannot see it.
+	 */
+	private static McpJsonMapper mcpJsonMapper(ObjectProvider<JsonMapper> jsonMapperProvider) {
+		return new JacksonMcpJsonMapper(jsonMapperProvider.getIfAvailable(JsonMapper::shared));
+	}
+
 	private static McpSyncClient buildClient(NamedModernClientMcpTransport namedTransport, Implementation clientInfo,
 			McpClientCommonProperties commonProperties, McpClientModernProperties modernProperties,
-			@Nullable ClientMcpSyncHandlersRegistry handlers,
+			McpJsonMapper jsonMapper, @Nullable ClientMcpSyncHandlersRegistry handlers,
 			List<McpClientCustomizer<McpClient.SyncBuilder>> clientCustomizers) {
 
 		McpClient.SyncBuilder clientBuilder = McpClient.sync(namedTransport.transport())
 			.clientInfo(clientInfo)
+			.jsonMapper(jsonMapper)
 			.roundTimeout(commonProperties.getRequestTimeout());
 
 		if (modernProperties.getCallTimeout() != null) {
@@ -610,11 +761,13 @@ public class McpClientModernAutoConfiguration {
 
 	private static McpAsyncClient buildAsyncClient(NamedModernClientMcpTransport namedTransport,
 			Implementation clientInfo, McpClientCommonProperties commonProperties,
-			McpClientModernProperties modernProperties, @Nullable ClientMcpAsyncHandlersRegistry handlers,
+			McpClientModernProperties modernProperties, McpJsonMapper jsonMapper,
+			@Nullable ClientMcpAsyncHandlersRegistry handlers,
 			List<McpClientCustomizer<McpClient.AsyncBuilder>> clientCustomizers) {
 
 		McpClient.AsyncBuilder clientBuilder = McpClient.async(namedTransport.transport())
 			.clientInfo(clientInfo)
+			.jsonMapper(jsonMapper)
 			.roundTimeout(commonProperties.getRequestTimeout());
 
 		if (modernProperties.getCallTimeout() != null) {
@@ -842,6 +995,16 @@ public class McpClientModernAutoConfiguration {
 					+ ". Remove the endpoint from the url if the server listens at " + base + ".");
 		}
 		return URI.create(base + endpoint + rest);
+	}
+
+	/**
+	 * The client scope and the listen setting of a modern connection.
+	 */
+	private record ConnectionSettings(boolean sharedClient, boolean customClientScope, boolean listening) {
+
+		/** A client for each request and no listen stream. */
+		static final ConnectionSettings DEFAULT = new ConnectionSettings(false, false, false);
+
 	}
 
 }
